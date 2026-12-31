@@ -2,7 +2,8 @@ import express from 'express';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { Store, newId } from './lib/store.js';
+import os from 'node:os';
+import { FileStore, PgStore, newId } from './lib/store.js';
 import { createAuth, limiter } from './lib/auth.js';
 import { homePage, projectPage, adminPage, loginPage, notFound, privacyPage } from './lib/views.js';
 
@@ -11,8 +12,8 @@ const str = (v, max) => typeof v === 'string' ? v.trim().slice(0, max) : '';
 const SETTING_LIMITS = { name: 80, heroTitle: 120, heroText: 400, about: 1500, phone: 40, email: 120, address: 200, hours: 120, area: 120, facebook: 300, instagram: 300, windows: 3000, interiors: 3000, steps: 3000 };
 export const CATEGORIES = ['Дограма', 'Интериорен ремонт', 'Цялостен проект'];
 
-export async function createApp({ dataDir, password, secret, secure = false, siteUrl = '' }) {
-  const store = await new Store(dataDir, path.join(root, 'seed')).init();
+export async function createApp({ dataDir, db, cacheDir, password, secret, secure = false, siteUrl = '' }) {
+  const store = await (db ? new PgStore(db, path.join(root, 'seed'), cacheDir) : new FileStore(dataDir, path.join(root, 'seed'))).init();
   const auth = createAuth({ password, secret, secure });
   const logins = limiter(10, 15 * 60e3), asks = limiter(30, 60 * 60e3);
   const app = express();
@@ -30,7 +31,10 @@ export async function createApp({ dataDir, password, secret, secure = false, sit
 
   app.get('/healthz', (req, res) => res.send('ok'));
   app.use('/assets', express.static(path.join(root, 'public'), { maxAge: '1h' }));
-  app.use('/media', express.static(store.media, { maxAge: '365d', immutable: true, index: false }));
+  app.get('/media/:file', async (req, res, next) => {
+    const m = /^([a-z0-9]+)-(480|1000|2000)\.webp$/.exec(req.params.file), buf = m && await store.image(m[1], +m[2]);
+    buf ? res.set('Cache-Control', 'public, max-age=31536000, immutable').type('webp').send(buf) : next();
+  });
 
   app.get('/', (req, res) => res.send(homePage(store, base(req))));
   app.get('/obekti/:slug', (req, res, next) => {
@@ -78,7 +82,10 @@ export async function createApp({ dataDir, password, secret, secure = false, sit
   const image = express.raw({ type: () => true, limit: '30mb' });
   const readImage = async (req, res) => {
     try { if (!Buffer.isBuffer(req.body) || !req.body.length) throw new Error('empty'); return await store.processImage(req.body); }
-    catch (e) { console.warn('image rejected:', e.message); res.status(415).json({ error: 'Файлът не може да се прочете. Използвайте JPG, PNG или WebP.' }); return null; }
+    catch (e) {
+      if (e.severity || e.code) throw e; // грешка от базата или диска, а не от самата снимка
+      console.warn('image rejected:', e.message); res.status(415).json({ error: 'Файлът не може да се прочете. Използвайте JPG, PNG или WebP.' }); return null;
+    }
   };
   const find = (req, res, next) => { req.project = store.project(req.params.id); req.project ? next() : res.status(404).json({ error: 'Обектът не е намерен.' }); };
 
@@ -140,6 +147,8 @@ export async function createApp({ dataDir, password, secret, secure = false, sit
 
   app.use((req, res) => req.path.startsWith('/admin/api') || req.path.startsWith('/api') ? res.status(404).json({ error: 'Няма такъв адрес.' }) : res.status(404).send(notFound(store, base(req))));
   app.use((err, req, res, next) => {
+    if (err.code === 'STALE') return res.status(409).json({ error: 'Данните са променени междувременно. Презаредете страницата и опитайте отново.' });
+    if (['53100', '53200', '53000', '53400'].includes(err.code)) { console.error(err.message); return res.status(507).json({ error: 'Безплатният лимит в Neon е достигнат. Изтрийте стари снимки или проверете акаунта в Neon.' }); }
     const status = err.status || 500; if (status >= 500) console.error(err);
     res.status(status).json({ error: status === 413 ? 'Файлът е по-голям от 30 MB.' : 'Възникна грешка. Опитайте отново.' });
   });
@@ -150,8 +159,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const prod = !!process.env.RENDER || process.env.NODE_ENV === 'production';
   const password = process.env.ADMIN_PASSWORD || '';
   if (!password) console.warn('ADMIN_PASSWORD липсва: админ панелът е изключен.');
+  const url = process.env.DATABASE_URL;
+  // Без постоянно място снимките биха изчезнали при първия рестарт, затова сайтът отказва да тръгне.
+  if (prod && !url && !process.env.DATA_DIR) { console.error('Липсва DATABASE_URL. Добавете адреса на базата от Neon в Environment.'); process.exit(1); }
+  let db;
+  if (url) {
+    const { default: pg } = await import('pg');
+    db = new pg.Pool({ connectionString: url, max: 3, idleTimeoutMillis: 10e3, connectionTimeoutMillis: 20e3 });
+    db.on('error', e => console.warn('Прекъсната връзка с базата:', e.message)); // Neon заспива и затваря връзките
+  }
   const { app } = await createApp({
-    dataDir: process.env.DATA_DIR || path.join(root, '.data'), password,
+    dataDir: process.env.DATA_DIR || path.join(root, '.data'), db, cacheDir: path.join(os.tmpdir(), 'dograma-media'), password,
     secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'), secure: prod,
     siteUrl: (process.env.SITE_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '')
   });

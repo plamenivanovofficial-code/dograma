@@ -1,0 +1,24 @@
+{
+  "name": "dograma-site",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "DATA_DIR=./.data ADMIN_PASSWORD=dev-password node --watch server.js",
+    "test": "node --test",
+    "build": "esbuild src/scenes.js --bundle --minify --format=esm --legal-comments=eof --outfile=public/js/scenes.js"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geologica": "^6.0.2",
+    "esbuild": "^0.28.2",
+    "three": "^0.188.0"
+  }
+}
